@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Full-Duplex Spoken Dialogue Demo</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 24px;
+      background: #f7f8fb;
+      color: #1f2937;
+    }
+    h1 { margin-bottom: 8px; }
+    .subtitle { margin-top: 0; color: #4b5563; }
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(180px, 240px));
+      gap: 12px;
+      margin: 16px 0 24px;
+    }
+    select {
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      background: white;
+    }
+    .card {
+      background: white;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h3 {
+      margin-top: 0;
+      margin-bottom: 12px;
+    }
+    .audio-row { margin: 12px 0; }
+    audio { width: 100%; }
+    .wave-wrap {
+      margin-top: 10px;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      overflow: hidden;
+      background: #ffffff;
+    }
+    .wave-label {
+      background: #f3f4f6;
+      color: #374151;
+      padding: 6px 10px;
+      font-size: 12px;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 260px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .text-box {
+      white-space: pre-wrap;
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+      padding: 10px;
+      min-height: 88px;
+    }
+    .meta {
+      margin-top: 10px;
+      font-size: 14px;
+      color: #4b5563;
+    }
+  </style>
+</head>
+<body>
+  <h1>Full-Duplex Spoken Dialogue Demo</h1>
+  <p class="subtitle">Stereo-only demo with dual-channel waveform and live playback cursor.</p>
+
+  <div class="controls">
+    <div>
+      <label for="scenario">Scenario</label>
+      <select id="scenario">
+        <option value="user_interruption">User Interruption</option>
+        <option value="user_backchannel">User Backchannel</option>
+      </select>
+    </div>
+    <div>
+      <label for="model">Model</label>
+      <select id="model">
+        <option value="channel-fusion">Channel Fusion</option>
+        <option value="cross-attention">Cross Attention</option>
+      </select>
+    </div>
+    <div>
+      <label for="sample">Sample</label>
+      <select id="sample"></select>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Stereo Audio + Waveform</h3>
+    <div class="audio-row">
+      <strong>Stereo Mix</strong>
+      <audio id="stereoAudio" controls></audio>
+    </div>
+    <div class="wave-wrap">
+      <div class="wave-label">Top lane: Channel 1 (left) | Bottom lane: Channel 2 (right)</div>
+      <canvas id="waveCanvas"></canvas>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h3>User Text</h3>
+      <div id="inputText" class="text-box"></div>
+    </div>
+    <div class="card">
+      <h3>Assistant Text</h3>
+      <div id="outputText" class="text-box"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Metadata</h3>
+    <div id="meta" class="meta"></div>
+  </div>
+
+  <script>
+    const scenarioEl = document.getElementById("scenario");
+    const modelEl = document.getElementById("model");
+    const sampleEl = document.getElementById("sample");
+    const stereoAudioEl = document.getElementById("stereoAudio");
+    const waveCanvas = document.getElementById("waveCanvas");
+    const waveCtx = waveCanvas.getContext("2d");
+    const inputTextEl = document.getElementById("inputText");
+    const outputTextEl = document.getElementById("outputText");
+    const metaEl = document.getElementById("meta");
+    const scenarioSamples = {
+      user_interruption: ["1", "10", "40", "55", "197"],
+      user_backchannel: ["5", "12", "60", "63", "67"]
+    };
+    let audioCtx = null;
+    let decodedBuffer = null;
+    let animationId = null;
+
+    function populateSampleOptions() {
+      const ids = scenarioSamples[scenarioEl.value] || [];
+      sampleEl.innerHTML = "";
+      for (const id of ids) {
+        const option = document.createElement("option");
+        option.value = id;
+        option.textContent = `Sample ${id}`;
+        sampleEl.appendChild(option);
+      }
+    }
+
+    function resizeCanvas() {
+      const cssWidth = waveCanvas.clientWidth;
+      const cssHeight = waveCanvas.clientHeight;
+      const dpr = window.devicePixelRatio || 1;
+      waveCanvas.width = Math.floor(cssWidth * dpr);
+      waveCanvas.height = Math.floor(cssHeight * dpr);
+      waveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function computePeaks(channelData, width) {
+      const peaks = [];
+      const block = Math.max(1, Math.floor(channelData.length / width));
+      for (let x = 0; x < width; x += 1) {
+        const start = x * block;
+        const end = Math.min(channelData.length, start + block);
+        let min = 1;
+        let max = -1;
+        for (let i = start; i < end; i += 1) {
+          const value = channelData[i];
+          if (value < min) min = value;
+          if (value > max) max = value;
+        }
+        peaks.push({ min, max });
+      }
+      return peaks;
+    }
+
+    function drawWaveform(cursorSeconds = null) {
+      const width = waveCanvas.clientWidth;
+      const height = waveCanvas.clientHeight;
+      waveCtx.clearRect(0, 0, width, height);
+      waveCtx.fillStyle = "#ffffff";
+      waveCtx.fillRect(0, 0, width, height);
+
+      waveCtx.strokeStyle = "#e5e7eb";
+      waveCtx.lineWidth = 1;
+      waveCtx.beginPath();
+      waveCtx.moveTo(0, height / 2);
+      waveCtx.lineTo(width, height / 2);
+      waveCtx.stroke();
+
+      if (!decodedBuffer) {
+        waveCtx.fillStyle = "#6b7280";
+        waveCtx.font = "14px Arial";
+        waveCtx.fillText("Loading waveform...", 12, 22);
+        return;
+      }
+
+      const topCenter = height * 0.25;
+      const bottomCenter = height * 0.75;
+      const laneHalfHeight = height * 0.22;
+
+      const leftData = decodedBuffer.getChannelData(0);
+      const rightData = decodedBuffer.numberOfChannels > 1
+        ? decodedBuffer.getChannelData(1)
+        : decodedBuffer.getChannelData(0);
+
+      const leftPeaks = computePeaks(leftData, width);
+      const rightPeaks = computePeaks(rightData, width);
+
+      waveCtx.strokeStyle = "#2563eb";
+      waveCtx.lineWidth = 1;
+      waveCtx.beginPath();
+      for (let x = 0; x < width; x += 1) {
+        const p = leftPeaks[x];
+        waveCtx.moveTo(x, topCenter + p.min * laneHalfHeight);
+        waveCtx.lineTo(x, topCenter + p.max * laneHalfHeight);
+      }
+      waveCtx.stroke();
+
+      waveCtx.strokeStyle = "#059669";
+      waveCtx.beginPath();
+      for (let x = 0; x < width; x += 1) {
+        const p = rightPeaks[x];
+        waveCtx.moveTo(x, bottomCenter + p.min * laneHalfHeight);
+        waveCtx.lineTo(x, bottomCenter + p.max * laneHalfHeight);
+      }
+      waveCtx.stroke();
+
+      if (cursorSeconds !== null && decodedBuffer.duration > 0) {
+        const ratio = Math.min(1, Math.max(0, cursorSeconds / decodedBuffer.duration));
+        const cursorX = ratio * width;
+        waveCtx.strokeStyle = "#dc2626";
+        waveCtx.lineWidth = 2;
+        waveCtx.beginPath();
+        waveCtx.moveTo(cursorX, 0);
+        waveCtx.lineTo(cursorX, height);
+        waveCtx.stroke();
+      }
+    }
+
+    function stopCursorAnimation() {
+      if (animationId !== null) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+      }
+    }
+
+    function startCursorAnimation() {
+      stopCursorAnimation();
+      const animate = () => {
+        drawWaveform(stereoAudioEl.currentTime);
+        if (!stereoAudioEl.paused && !stereoAudioEl.ended) {
+          animationId = requestAnimationFrame(animate);
+        }
+      };
+      animationId = requestAnimationFrame(animate);
+    }
+
+    function sampleBasePath() {
+      return `./${scenarioEl.value}/${modelEl.value}/${sampleEl.value}`;
+    }
+
+    async function loadJson(path) {
+      const response = await fetch(path);
+      if (!response.ok) {
+        throw new Error(`Failed to load ${path}`);
+      }
+      return response.json();
+    }
+
+    async function render() {
+      const base = sampleBasePath();
+
+      stereoAudioEl.src = `${base}/stereo.wav`;
+      stopCursorAnimation();
+      decodedBuffer = null;
+      drawWaveform(null);
+
+      try {
+        const [inputJson, outputJson, metadataJson] = await Promise.all([
+          loadJson(`${base}/input.json`),
+          loadJson(`${base}/output.json`),
+          loadJson(`${base}/metadata.json`)
+        ]);
+
+        inputTextEl.textContent = inputJson.text || "(no user text found)";
+        outputTextEl.textContent = outputJson.text || "(no assistant text found)";
+
+        const context = metadataJson.context_text || "";
+        const current = metadataJson.current_turn_text || metadataJson.backchannel_text || "";
+        metaEl.textContent = `Context: ${context} | Trigger: ${current}`;
+      } catch (error) {
+        inputTextEl.textContent = "Could not load transcript JSON. Please serve this folder via a local HTTP server.";
+        outputTextEl.textContent = "Could not load transcript JSON. Please serve this folder via a local HTTP server.";
+        metaEl.textContent = error.message;
+      }
+
+      try {
+        if (!audioCtx) {
+          audioCtx = new AudioContext();
+        }
+        const response = await fetch(`${base}/stereo.wav`);
+        if (!response.ok) {
+          throw new Error("Failed to load stereo waveform audio.");
+        }
+        const arrayBuffer = await response.arrayBuffer();
+        decodedBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+        drawWaveform(stereoAudioEl.currentTime);
+      } catch (error) {
+        decodedBuffer = null;
+        drawWaveform(null);
+        metaEl.textContent = `${metaEl.textContent} | Waveform error: ${error.message}`;
+      }
+    }
+
+    scenarioEl.addEventListener("change", () => {
+      populateSampleOptions();
+      render();
+    });
+    modelEl.addEventListener("change", render);
+    sampleEl.addEventListener("change", render);
+    stereoAudioEl.addEventListener("play", startCursorAnimation);
+    stereoAudioEl.addEventListener("pause", () => {
+      stopCursorAnimation();
+      drawWaveform(stereoAudioEl.currentTime);
+    });
+    stereoAudioEl.addEventListener("seeked", () => drawWaveform(stereoAudioEl.currentTime));
+    stereoAudioEl.addEventListener("ended", () => {
+      stopCursorAnimation();
+      drawWaveform(stereoAudioEl.currentTime);
+    });
+    window.addEventListener("resize", () => {
+      resizeCanvas();
+      drawWaveform(stereoAudioEl.currentTime);
+    });
+
+    populateSampleOptions();
+    resizeCanvas();
+    render();
+  </script>
+</body>
+</html>
